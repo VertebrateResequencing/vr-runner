@@ -1584,46 +1584,63 @@ sub get_java_limits
 {
     my ($self,$cmd) = @_;
 
-    if ( !($cmd =~ /-Xmx(\S+)/) && !($cmd =~ /-Xms(\S+)/) ) { return undef; }
-
-    my $xmx = $1;
-    if ( $xmx=~/(\S+)g$/i ) { $xmx = $1*1024; }
-    elsif ( $xmx=~/(\S+)m$/i ) { $xmx = $1; }
-
-    return $xmx;
+    my $size = qr/(\d+)([kmg]?)(?=[\s'"]|$)/i;
+    if ( !($cmd =~ /-Xmx$size/) && !($cmd =~ /-Xms$size/) ) { return undef; }
+    my ($value,$unit) = ($1,lc($2));
+    my %scale = (''=>1/(1024*1024), k=>1/1024, m=>1, g=>1024);
+    return $value*$scale{$unit};
 }
 
+# Shell-quote only arguments introduced by Runner; leave the user's command intact.
+sub _java_shell_quote
+{
+    my ($self,$value) = @_;
+    $value =~ s/'/'"'"'/g;
+    return "'$value'";
+}
+
+sub _java_heap_memory
+{
+    my ($self,$options,%args) = @_;
+    my $fraction = exists($args{java_heap_fraction}) ? $args{java_heap_fraction} : ($$self{java_heap_fraction} // 0.9);
+    my $reserve = exists($args{java_heap_reserve}) ? $args{java_heap_reserve} : ($$self{java_heap_reserve} // 0);
+    if ( $fraction !~ /^(?:\d+(?:\.\d*)?|\.\d+)$/ || $fraction<=0 || $fraction>1 ) { $self->throw('java_heap_fraction must be > 0 and <= 1'); }
+    if ( $reserve !~ /^\d+$/ ) { $self->throw('java_heap_reserve must be a nonnegative number of MB'); }
+    my $limit = $self->get_limits('memory');
+    my $mem = defined($limit) ? int($limit*$fraction)-$reserve : 500;
+    if ( defined($limit) && $mem<=0 ) { $self->throw('Job memory is too small for java_heap_fraction/java_heap_reserve'); }
+    my $xmx = $self->get_java_limits($options);
+    $mem = int($xmx+0.999999) if defined($xmx) && $mem<$xmx;
+    return $mem;
+}
 
 sub _java_cmd_prep
 {
     my ($self,$cmd,%args) = @_;
 
-    if ( !($cmd=~/^\S*java\s+/ ) ) { return $cmd; }
-
-    my $xmx = $self->get_java_limits($cmd);
-    if ( !defined $xmx ) { return $cmd; }
-
-    my $mem = $self->get_limits('memory');
-    $mem = defined $mem ? int($mem*0.9) : 0;
-    if ( $mem <= 0 ) { $mem = 500; }
-    if ( $mem < $xmx ) { $mem = $xmx; }
-
-    $cmd =~ s/-Xms\S+/-Xms${mem}m/;
-    $cmd =~ s/-Xmx\S+/-Xmx${mem}m/;
+    my @heaps = $cmd =~ /-Xmx(\d+[kmg]?)(?=[\s'"]|$)/gi;
+    if ( @heaps!=1 ) { $self->throw('Expected exactly one literal -Xmx<size> when using java_err_file'); }
+    my $mem = $self->_java_heap_memory($cmd,%args);
+    # Change only the size, preserving wrapper syntax, quoting and -Xms.
+    $cmd =~ s/(?<=-Xmx)\d+[kmg]?(?=[\s'"]|$)/${mem}m/gi;
 
     if ( -e $args{java_err_file} )
     {
-        `(cat $args{java_err_file}; echo;) >> $args{java_err_file}.prev`;
-        unlink($args{java_err_file});
+        open(my $old,'<',$args{java_err_file}) or $self->throw("$args{java_err_file}: $!");
+        open(my $prev,'>>',"$args{java_err_file}.prev") or $self->throw("$args{java_err_file}.prev: $!");
+        while (my $line=<$old>) { print $prev $line; }
+        print $prev "\n";
+        close($old) or $self->throw($!);
+        close($prev) or $self->throw($!);
     }
-    return "$cmd >$args{java_err_file} 2>&1";
+    return "$cmd >".$self->_java_shell_quote($args{java_err_file})." 2>&1";
 }
 sub _java_cmd_err
 {
     my ($self,$cmd,%args) = @_;
 
     my $out_of_memory = 0;
-    open(my $fh,'<',$args{java_err_file}) or $self->throw("$args{java_err_file}: $!");
+    open(my $fh,'<',$args{java_err_file}) or return;
     while (my $line=<$fh>)
     {
         if ( $line=~/java.lang.OutOfMemoryError/ ) { $out_of_memory = 1; last; }
@@ -1633,7 +1650,12 @@ sub _java_cmd_err
     if ( !$out_of_memory ) { return; }      # not an out of memory error, exit the standard way
 
     # out of memory: tell the runner to use more memory next time
-    my $mem = $self->get_limits('memory');
+    my $mem = $self->get_limits('memory') // 0;
+    my $heap = $self->get_java_limits($cmd) // 500;
+    my $fraction = $args{java_heap_fraction} // $$self{java_heap_fraction} // 0.9;
+    my $reserve = $args{java_heap_reserve} // $$self{java_heap_reserve} // 0;
+    my $heap_limit = int(($heap+$reserve)/$fraction+0.999999);
+    $mem = $heap_limit if $mem<$heap_limit;
     if ( exists($args{memstep}) ) { $mem += $args{memstep}; }
     elsif ( exists($$self{memstep}) ) { $mem += $$self{memstep} }
     else { $mem += 2000; }
@@ -1650,11 +1672,16 @@ sub _java_cmd_err
                 The command to be executed
             <hash>
                 Optional arguments:
-                - exit_on_error     .. if set to 0, don't throw on errors. If not given, exit_on_error=1 is assumed
-                - java_err_file     .. temporary file used for increasing java limits
-                - memstep           .. increase memory by this amount if the java command fails [2000]
-                - require_status    .. throw if exit status is different [0]
-                - verbose           .. print command to STDERR before executing [0]
+                - exit_on_error      .. If set to 0, don't throw on errors. If not given, exit_on_error=1 is assumed
+                - java_err_file      .. Capture output and enable Java memory retries. Requires exactly one literal
+                                            -Xmx<size>, including for wrapper commands. Use a single invocation,
+                                            without shell pipelines/redirects.
+                - java_heap_fraction .. Fraction of job memory available to the JVM [0.9]
+                - java_heap_reserve  .. Additional MB reserved outside the heap [0]
+                                            Both heap settings may also be set on the Runner object.
+                - memstep            .. Increase memory by this amount if the java command fails [2000]
+                - require_status     .. Throw if exit status is different [0]
+                - verbose            .. Print command to STDERR before executing [0]
 
 =cut
 
@@ -1698,15 +1725,16 @@ sub cmd
         if ( $args{java_err_file} ) { $self->_java_cmd_err($cmd,%args); }
 
         my $msg;
-        if ( $? & 0xff )
+        if ( $exit_status & 0xff )
         {
-            $msg = "The command died with signal ".($? & 0xff);
+            $msg = "The command died with signal ".($exit_status & 0xff);
         }
         else
         {
-            $msg = "The command exited with status ".($? >> 8)." (expected $status)";
+            $msg = "The command exited with status ".($exit_status >> 8)." (expected $status)";
         }
         $msg .= ":\n\t$cmd\n\n";
+        $msg .= "Command output: $args{java_err_file}\n" if $args{java_err_file};
         if ( @out ) {  $msg .= join('',@out,"\n\n"); }
         $self->throw($msg);
     }
